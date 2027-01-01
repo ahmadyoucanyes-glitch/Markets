@@ -1,0 +1,6 @@
+{
+  "name": "Markets OS",
+  "description": "نظام متكامل لإدارة وتشغيل البقالات والميني ماركت — المرحلة الأولى (الأساس المعماري والواجهة العربية)",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

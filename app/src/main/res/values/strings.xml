@@ -1,0 +1,44 @@
+<resources>
+    <string name="app_name">Markets OS</string>
+    <string name="app_subtitle">نظام إدارة البقالة والميني ماركت</string>
+    <string name="phase_one_badge">المرحلة 1 · أساس معماري</string>
+
+    <!-- Roles -->
+    <string name="role_owner">المالك</string>
+    <string name="role_cashier">الكاشير</string>
+    <string name="role_switch_label">الدور الحالي</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">الرئيسية</string>
+    <string name="nav_pos">البيع</string>
+    <string name="nav_inventory">المخزون</string>
+    <string name="nav_finance">المالية</string>
+    <string name="nav_reports">التقارير</string>
+    <string name="nav_more">البنية</string>
+
+    <!-- Secondary destinations -->
+    <string name="dest_purchases">المشتريات والموردون</string>
+    <string name="dest_customers">العملاء والديون</string>
+    <string name="dest_returns">المرتجعات المبسطة</string>
+    <string name="dest_cashboxes">الصناديق والعملات</string>
+    <string name="dest_shifts">الورديات والإغلاق</string>
+    <string name="dest_architecture">البنية والعقود والاختبارات</string>
+
+    <!-- Actions -->
+    <string name="action_reset_demo">إعادة ضبط العرض</string>
+    <string name="action_run_scenario">تشغيل سيناريو اليوم الكامل</string>
+    <string name="action_back">رجوع</string>
+    <string name="action_confirm">تأكيد</string>
+    <string name="action_cancel">إلغاء</string>
+
+    <!-- Currencies -->
+    <string name="currency_iqd">د.ع</string>
+    <string name="currency_usd">$</string>
+    <string name="exchange_rate_prefix">سعر الصرف:</string>
+
+    <!-- Content descriptions -->
+    <string name="cd_role_switch">تبديل دور المستخدم بين المالك والكاشير</string>
+    <string name="cd_reset_demo">إعادة ضبط البيانات التجريبية إلى الأرصدة الافتتاحية</string>
+    <string name="cd_open_section">فتح القسم</string>
+    <string name="cd_back_button">العودة إلى الشاشة السابقة</string>
+</resources>
