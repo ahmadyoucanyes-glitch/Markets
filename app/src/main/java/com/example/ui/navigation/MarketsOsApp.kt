@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -80,6 +81,27 @@ fun MarketsOsApp(viewModel: MarketsViewModel) {
         } else {
             navController.navigate(route) { launchSingleTop = true }
         }
+    }
+
+    if (uiState.recoveryWarningMessage != null) {
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissRecoveryWarning() },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = "تحذير استعادة البيانات",
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text("تنبيه استعادة البيانات المحلية") },
+            text = { Text(uiState.recoveryWarningMessage.orEmpty()) },
+            confirmButton = {
+                TextButton(
+                    onClick = { viewModel.dismissRecoveryWarning() },
+                    modifier = Modifier.testTag("dismiss_recovery_dialog_button"),
+                ) { Text("فهمت") }
+            },
+        )
     }
 
     if (showResetConfirm) {

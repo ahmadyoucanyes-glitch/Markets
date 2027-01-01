@@ -11,7 +11,7 @@ import com.example.ui.state.MarketsViewModel
 import com.example.ui.theme.MarketsOsTheme
 
 class MainActivity : ComponentActivity() {
-    private val appContainer by lazy { AppContainer() }
+    private val appContainer by lazy { AppContainer(applicationContext) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

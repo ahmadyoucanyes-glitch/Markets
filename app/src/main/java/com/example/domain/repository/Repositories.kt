@@ -35,6 +35,8 @@ import kotlinx.coroutines.flow.StateFlow
 
 interface StoreStateRepository {
     val snapshot: StateFlow<StoreSnapshot>
+    val recoveryWarningMessage: StateFlow<String?>
+    fun dismissRecoveryWarning()
     fun resetDemoData()
     fun updateExchangeRate(newRate: ExchangeRate): DomainResult<ExchangeRate>
     fun markScenarioExecuted()

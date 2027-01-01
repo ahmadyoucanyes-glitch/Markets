@@ -21,6 +21,7 @@ data class MarketsUiState(
     val portStatuses: List<PortStatus> = emptyList(),
     val reportSpecs: List<ReportType> = emptyList(),
     val backupStatusLabel: String = "",
+    val recoveryWarningMessage: String? = null,
     val feedbackMessage: String? = null,
     val isFeedbackError: Boolean = false,
 )
@@ -33,6 +34,7 @@ class MarketsViewModel(private val container: AppContainer) : ViewModel() {
             portStatuses = container.portStatuses,
             reportSpecs = container.reportsRepository.getReportSpecs(),
             backupStatusLabel = container.backupService.lastSuccessfulBackupLabel(),
+            recoveryWarningMessage = container.storeStateRepository.recoveryWarningMessage.value,
         ),
     )
     val uiState: StateFlow<MarketsUiState> = _uiState.asStateFlow()
@@ -123,6 +125,11 @@ class MarketsViewModel(private val container: AppContainer) : ViewModel() {
                 syncSnapshot(feedback = result.error.messageAr, isError = true)
             }
         }
+    }
+
+    fun dismissRecoveryWarning() {
+        container.storeStateRepository.dismissRecoveryWarning()
+        _uiState.update { it.copy(recoveryWarningMessage = null) }
     }
 
     fun clearFeedback() {

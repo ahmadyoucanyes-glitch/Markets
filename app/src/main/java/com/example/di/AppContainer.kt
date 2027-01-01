@@ -1,10 +1,12 @@
 package com.example.di
 
+import android.content.Context
 import com.example.data.adapters.SimulatedBackupService
 import com.example.data.adapters.SimulatedBarcodeScanner
 import com.example.data.adapters.SimulatedCashDrawer
 import com.example.data.adapters.SimulatedReceiptPrinter
 import com.example.data.demo.DemoMarketsStore
+import com.example.data.storage.LocalFileSnapshotStorage
 import com.example.domain.repository.AuditRepository
 import com.example.domain.repository.AuthServicePort
 import com.example.domain.repository.BackupServicePort
@@ -20,7 +22,9 @@ import com.example.domain.repository.ReportsRepository
 import com.example.domain.repository.ReturnsRepository
 import com.example.domain.repository.SalesRepository
 import com.example.domain.repository.ShiftsRepository
+import com.example.domain.repository.SnapshotStoragePort
 import com.example.domain.repository.StoreStateRepository
+import java.io.File
 
 /**
  * Manual dependency container (Constructor Injection) for Markets OS.
@@ -28,8 +32,14 @@ import com.example.domain.repository.StoreStateRepository
  * Intentionally avoids annotation-processor DI overhead so future Android developers can
  * inspect and swap production implementations in one single place.
  */
-class AppContainer {
-    private val demoStore = DemoMarketsStore()
+class AppContainer(
+    snapshotStorage: SnapshotStoragePort? = null,
+) {
+    constructor(context: Context) : this(
+        snapshotStorage = LocalFileSnapshotStorage(File(context.applicationContext.filesDir, "markets_os_snapshots")),
+    )
+
+    private val demoStore = DemoMarketsStore(snapshotStorage = snapshotStorage)
 
     // Swappable repositories
     val storeStateRepository: StoreStateRepository = demoStore

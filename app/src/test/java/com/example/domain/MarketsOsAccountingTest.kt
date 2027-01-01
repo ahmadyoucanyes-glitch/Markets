@@ -281,4 +281,224 @@ class MarketsOsAccountingTest {
         assertEquals(profitAfterSale, store.snapshot.value.grossProfitIqd)
         assertTrue(store.snapshot.value.balanceSheetBalanced)
     }
+
+    @Test
+    fun `local file snapshot persists full workday scenario across restart and clears on reset`() {
+        val tempDir = java.nio.file.Files.createTempDirectory("markets-os-snap-test").toFile()
+        try {
+            val storage = com.example.data.storage.LocalFileSnapshotStorage(tempDir)
+            val store1 = DemoMarketsStore(clock = { 1_700_000_000_000L }, snapshotStorage = storage)
+            val exec = ReferenceScenario.execute(
+                storeRepo = store1,
+                inventoryRepo = store1,
+                salesRepo = store1,
+                customersRepo = store1,
+                returnsRepo = store1,
+                purchasesRepo = store1,
+                cashboxRepo = store1,
+                shiftsRepo = store1,
+                approveShortageAsLoss = true,
+            )
+            assertTrue(exec is DomainResult.Success && exec.value.allPassed)
+            val expectedSnapshot = store1.snapshot.value
+
+            // Simulate full app restart with a brand-new DemoMarketsStore reading from disk
+            val store2 = DemoMarketsStore(clock = { 1_700_000_005_000L }, snapshotStorage = storage)
+            assertFalse(store2.recoveredFromCorruptedSnapshot)
+            val reloaded = store2.snapshot.value
+            assertEquals(expectedSnapshot.netSalesIqd, reloaded.netSalesIqd)
+            assertEquals(expectedSnapshot.cashboxIqd, reloaded.cashboxIqd)
+            assertEquals(expectedSnapshot.cashboxUsd, reloaded.cashboxUsd)
+            assertEquals(expectedSnapshot.electronicCollectionIqd, reloaded.electronicCollectionIqd)
+            assertEquals(expectedSnapshot.totalInventoryValueIqd, reloaded.totalInventoryValueIqd)
+            assertEquals(expectedSnapshot.sales.size, reloaded.sales.size)
+            assertEquals(expectedSnapshot.purchases.size, reloaded.purchases.size)
+            assertEquals(expectedSnapshot.returns.size, reloaded.returns.size)
+            assertEquals(expectedSnapshot.processedIdempotencyKeys, reloaded.processedIdempotencyKeys)
+            assertTrue(reloaded.scenarioExecuted)
+            assertTrue(reloaded.balanceSheetBalanced)
+
+            // Reset demo data must clear disk snapshot so restart yields clean opening balances
+            store2.resetDemoData()
+            val store3 = DemoMarketsStore(clock = { 1_700_000_010_000L }, snapshotStorage = storage)
+            assertEquals(IqdAmount(100_000L), store3.snapshot.value.cashboxIqd)
+            assertEquals(UsdAmount.ZERO, store3.snapshot.value.cashboxUsd)
+            assertEquals(0, store3.snapshot.value.sales.size)
+            assertFalse(store3.snapshot.value.scenarioExecuted)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `corrupted or incompatible snapshot recovers safely to clean opening balances`() {
+        val tempDir = java.nio.file.Files.createTempDirectory("markets-os-corrupt-test").toFile()
+        try {
+            val storage = com.example.data.storage.LocalFileSnapshotStorage(tempDir)
+            // Case 1: malformed JSON
+            storage.saveJson(DemoMarketsStore.SNAPSHOT_STORAGE_KEY, "{not-valid-json!!!")
+            val recovered1 = DemoMarketsStore(clock = { 1_700_000_000_000L }, snapshotStorage = storage)
+            assertTrue(recovered1.recoveredFromCorruptedSnapshot)
+            assertTrue(!recovered1.recoveryWarningMessage.value.isNullOrBlank())
+            assertEquals(IqdAmount(100_000L), recovered1.snapshot.value.cashboxIqd)
+            assertEquals(IqdAmount(200_000L), recovered1.snapshot.value.totalInventoryValueIqd)
+            assertTrue(recovered1.snapshot.value.balanceSheetBalanced)
+            recovered1.dismissRecoveryWarning()
+            assertEquals(null, recovered1.recoveryWarningMessage.value)
+
+            // Case 2: incompatible schemaVersion
+            storage.saveJson(
+                DemoMarketsStore.SNAPSHOT_STORAGE_KEY,
+                """{"schemaVersion":999,"storeName":"future","exchangeRateIqdPerUsd":1500}""",
+            )
+            val recovered2 = DemoMarketsStore(clock = { 1_700_000_000_000L }, snapshotStorage = storage)
+            assertTrue(recovered2.recoveredFromCorruptedSnapshot)
+            assertTrue(!recovered2.recoveryWarningMessage.value.isNullOrBlank())
+            assertEquals(IqdAmount(100_000L), recovered2.snapshot.value.cashboxIqd)
+            assertEquals(null, DemoMarketsStore(clock = { 1_700_000_000_000L }, snapshotStorage = storage).recoveryWarningMessage.value)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `invalid purchase quantities and negative unit costs return DomainError with zero mutation`() {
+        val store = DemoMarketsStore(clock = { 1_700_000_000_000L })
+        val rice = store.getProducts().first { it.id == ReferenceScenario.PRODUCT_RICE_ID }
+        val before = store.snapshot.value
+
+        val zeroQty = store.recordPurchase(
+            idempotencyKey = "pur-zero",
+            supplierId = ReferenceScenario.SUPPLIER_MAIN_ID,
+            lines = listOf(PurchaseLine(rice.id, rice.name, 0L, IqdAmount(2_000L))),
+            paidCashIqd = IqdAmount.ZERO,
+            note = "zero qty",
+        )
+        assertTrue(zeroQty is DomainResult.Error && zeroQty.error is DomainError.ValidationFailed)
+        assertEquals(before, store.snapshot.value)
+
+        val negQty = store.recordPurchase(
+            idempotencyKey = "pur-neg-qty",
+            supplierId = ReferenceScenario.SUPPLIER_MAIN_ID,
+            lines = listOf(PurchaseLine(rice.id, rice.name, -5L, IqdAmount(2_000L))),
+            paidCashIqd = IqdAmount.ZERO,
+            note = "negative qty",
+        )
+        assertTrue(negQty is DomainResult.Error && negQty.error is DomainError.ValidationFailed)
+        assertEquals(before, store.snapshot.value)
+
+        val negCost = store.recordPurchase(
+            idempotencyKey = "pur-neg-cost",
+            supplierId = ReferenceScenario.SUPPLIER_MAIN_ID,
+            lines = listOf(PurchaseLine(rice.id, rice.name, 5L, IqdAmount(-100L))),
+            paidCashIqd = IqdAmount.ZERO,
+            note = "negative cost",
+        )
+        assertTrue(negCost is DomainResult.Error && negCost.error is DomainError.ValidationFailed)
+        assertEquals(before, store.snapshot.value)
+    }
+
+    @Test
+    fun `supplier overpayment is rejected without mutating cashbox or payable balance`() {
+        val store = DemoMarketsStore(clock = { 1_700_000_000_000L })
+        // Increase cashbox first via cash sale so cashbox check won't mask the payable cap check
+        val juice = store.getProducts().first { it.id == ReferenceScenario.PRODUCT_JUICE_ID }
+        store.recordSale(
+            idempotencyKey = "sale-for-cash",
+            lines = listOf(SaleLine(juice.id, juice.name, 10L, IqdAmount(1_500L), juice.averageCostMicros)),
+            payment = SalePaymentBreakdown(method = PaymentMethod.CASH, iqdReceived = IqdAmount(15_000L)),
+            customerId = null,
+            note = "top up cashbox",
+            allowNegativeStockOverride = false,
+        )
+        val before = store.snapshot.value
+
+        val overPay = store.paySupplier(
+            idempotencyKey = "spay-over",
+            supplierId = ReferenceScenario.SUPPLIER_MAIN_ID,
+            amountIqd = IqdAmount(100_001L),
+            note = "exceeds payable",
+        )
+        assertTrue(overPay is DomainResult.Error && overPay.error is DomainError.ValidationFailed)
+        assertEquals(before, store.snapshot.value)
+    }
+
+    @Test
+    fun `return validation blocks negative refunds walkin credit adjustment and excess customer credit`() {
+        val store = DemoMarketsStore(clock = { 1_700_000_000_000L })
+        val juice = store.getProducts().first { it.id == ReferenceScenario.PRODUCT_JUICE_ID }
+        val oil = store.getProducts().first { it.id == ReferenceScenario.PRODUCT_OIL_ID }
+
+        // Walk-in cash sale
+        val walkIn = (store.recordSale(
+            idempotencyKey = "ret-walkin",
+            lines = listOf(SaleLine(juice.id, juice.name, 4L, IqdAmount(1_500L), juice.averageCostMicros)),
+            payment = SalePaymentBreakdown(method = PaymentMethod.CASH, iqdReceived = IqdAmount(6_000L)),
+            customerId = null,
+            note = "walk-in",
+            allowNegativeStockOverride = false,
+        ) as DomainResult.Success).value
+
+        val beforeWalkIn = store.snapshot.value
+
+        // Negative cash refund masked by inflated credit adjustment
+        val negCash = store.recordReturn(
+            idempotencyKey = "ret-neg-cash",
+            originalInvoiceId = walkIn.id,
+            lines = listOf(ReturnLine(juice.id, juice.name, 2L, IqdAmount(1_500L), juice.averageCostMicros)),
+            refundCashIqd = IqdAmount(-1_000L),
+            refundCreditAdjustmentIqd = IqdAmount(4_000L),
+            reason = "negative cash",
+        )
+        assertTrue(negCash is DomainResult.Error && negCash.error is DomainError.InvalidReturn)
+        assertEquals(beforeWalkIn, store.snapshot.value)
+
+        // Negative credit adjustment masked by inflated cash refund
+        val negCredit = store.recordReturn(
+            idempotencyKey = "ret-neg-credit",
+            originalInvoiceId = walkIn.id,
+            lines = listOf(ReturnLine(juice.id, juice.name, 2L, IqdAmount(1_500L), juice.averageCostMicros)),
+            refundCashIqd = IqdAmount(4_000L),
+            refundCreditAdjustmentIqd = IqdAmount(-1_000L),
+            reason = "negative credit",
+        )
+        assertTrue(negCredit is DomainResult.Error && negCredit.error is DomainError.InvalidReturn)
+        assertEquals(beforeWalkIn, store.snapshot.value)
+
+        // Credit adjustment on walk-in invoice (no customer attached)
+        val walkInCredit = store.recordReturn(
+            idempotencyKey = "ret-walkin-credit",
+            originalInvoiceId = walkIn.id,
+            lines = listOf(ReturnLine(juice.id, juice.name, 2L, IqdAmount(1_500L), juice.averageCostMicros)),
+            refundCashIqd = IqdAmount.ZERO,
+            refundCreditAdjustmentIqd = IqdAmount(3_000L),
+            reason = "no customer",
+        )
+        assertTrue(walkInCredit is DomainResult.Error && walkInCredit.error is DomainError.InvalidReturn)
+        assertEquals(beforeWalkIn, store.snapshot.value)
+
+        // Credit sale to Abu Mohammed then pay off his entire debt so remaining debt = 0
+        val creditSale = (store.recordSale(
+            idempotencyKey = "ret-cust-sale",
+            lines = listOf(SaleLine(oil.id, oil.name, 2L, IqdAmount(3_500L), oil.averageCostMicros)),
+            payment = SalePaymentBreakdown(method = PaymentMethod.CREDIT, creditIqd = IqdAmount(7_000L)),
+            customerId = ReferenceScenario.CUSTOMER_ABU_MOHAMMED_ID,
+            note = "credit sale",
+            allowNegativeStockOverride = false,
+        ) as DomainResult.Success).value
+        // Opening debt 50,000 + 7,000 = 57,000; collect full 57,000
+        store.collectDebt("col-full", ReferenceScenario.CUSTOMER_ABU_MOHAMMED_ID, IqdAmount(57_000L), "paid all")
+        val beforeExcess = store.snapshot.value
+
+        val excessCredit = store.recordReturn(
+            idempotencyKey = "ret-excess-credit",
+            originalInvoiceId = creditSale.id,
+            lines = listOf(ReturnLine(oil.id, oil.name, 1L, IqdAmount(3_500L), oil.averageCostMicros)),
+            refundCashIqd = IqdAmount.ZERO,
+            refundCreditAdjustmentIqd = IqdAmount(3_500L),
+            reason = "debt already zero",
+        )
+        assertTrue(excessCredit is DomainResult.Error && excessCredit.error is DomainError.InvalidReturn)
+        assertEquals(beforeExcess, store.snapshot.value)
+    }
 }

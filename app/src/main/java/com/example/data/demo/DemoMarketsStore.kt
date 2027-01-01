@@ -39,6 +39,7 @@ import com.example.domain.repository.ReportsRepository
 import com.example.domain.repository.ReturnsRepository
 import com.example.domain.repository.SalesRepository
 import com.example.domain.repository.ShiftsRepository
+import com.example.domain.repository.SnapshotStoragePort
 import com.example.domain.repository.StoreStateRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -58,6 +59,7 @@ import java.util.UUID
 class DemoMarketsStore(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val idGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val snapshotStorage: SnapshotStoragePort? = null,
 ) : StoreStateRepository,
     SalesRepository,
     InventoryRepository,
@@ -70,17 +72,64 @@ class DemoMarketsStore(
     AuditRepository,
     AuthServicePort {
 
-    private val _snapshot = MutableStateFlow(IraqiMarketSeed.createOpeningSnapshot(nowEpochMs = clock()))
+    companion object {
+        const val SNAPSHOT_STORAGE_KEY = "markets_os_demo_snapshot_v1"
+    }
+
+    var recoveredFromCorruptedSnapshot: Boolean = false
+        private set
+
+    private val _recoveryWarningMessage = MutableStateFlow<String?>(null)
+    override val recoveryWarningMessage: StateFlow<String?> = _recoveryWarningMessage.asStateFlow()
+
+    private val _snapshot = MutableStateFlow(loadInitialSnapshot())
     override val snapshot: StateFlow<StoreSnapshot> = _snapshot.asStateFlow()
+
+    override fun dismissRecoveryWarning() {
+        _recoveryWarningMessage.value = null
+    }
+
+    private fun loadInitialSnapshot(): StoreSnapshot {
+        val raw = snapshotStorage?.loadJson(SNAPSHOT_STORAGE_KEY)
+        if (!raw.isNullOrBlank()) {
+            val decoded = SnapshotJsonCodec.decode(raw)
+            if (decoded != null) return decoded
+            // Corrupted or incompatible snapshot: notify user explicitly (never silent) and recover cleanly
+            recoveredFromCorruptedSnapshot = true
+            _recoveryWarningMessage.value =
+                "تعذر استعادة بيانات العمل السابقة بسبب تلف ملف الحفظ المحلي أو عدم توافق إصداره. تم مسح الملف التالف وإعادة النظام إلى حالة افتتاحية نظيفة بأمان."
+            snapshotStorage.clear(SNAPSHOT_STORAGE_KEY)
+            val fallback = IraqiMarketSeed.createOpeningSnapshot(nowEpochMs = clock())
+            val recoveryAudit = AuditEntry(
+                id = idGenerator(),
+                actionTitle = "استعادة آمنة من ملف بيانات تالف",
+                entityRef = "STORAGE-RECOVERY",
+                actorName = fallback.currentUser.displayName,
+                actorRole = fallback.currentUser.role,
+                details = "تعذر قراءة اللقطة المحلية السابقة؛ تمت استعادة الأرصدة الافتتاحية المرجعية بأمان.",
+                createdAtEpochMs = clock(),
+            )
+            return fallback.copy(auditLog = listOf(recoveryAudit) + fallback.auditLog)
+        }
+        return IraqiMarketSeed.createOpeningSnapshot(nowEpochMs = clock())
+    }
+
+    private fun commitState(next: StoreSnapshot) {
+        _snapshot.value = next
+        snapshotStorage?.saveJson(SNAPSHOT_STORAGE_KEY, SnapshotJsonCodec.encode(next))
+    }
 
     override fun resetDemoData() {
         val currentRole = _snapshot.value.currentUser.role
         val user = if (currentRole == UserRole.OWNER) IraqiMarketSeed.ownerAccount else IraqiMarketSeed.cashierAccount
+        recoveredFromCorruptedSnapshot = false
+        _recoveryWarningMessage.value = null
+        snapshotStorage?.clear(SNAPSHOT_STORAGE_KEY)
         _snapshot.value = IraqiMarketSeed.createOpeningSnapshot(currentUser = user, nowEpochMs = clock())
     }
 
     override fun markScenarioExecuted() {
-        _snapshot.value = _snapshot.value.copy(scenarioExecuted = true)
+        commitState(_snapshot.value.copy(scenarioExecuted = true))
     }
 
     override fun updateExchangeRate(newRate: ExchangeRate): DomainResult<ExchangeRate> {
@@ -97,7 +146,7 @@ class DemoMarketsStore(
             details = "${s.exchangeRate.formatArabic()} ← ${newRate.formatArabic()}",
             createdAtEpochMs = clock(),
         )
-        _snapshot.value = s.copy(exchangeRate = newRate, auditLog = listOf(audit) + s.auditLog)
+        commitState(s.copy(exchangeRate = newRate, auditLog = listOf(audit) + s.auditLog))
         return DomainResult.Success(newRate)
     }
 
@@ -115,7 +164,7 @@ class DemoMarketsStore(
             details = "الانتقال إلى صلاحية ${role.titleAr}.",
             createdAtEpochMs = clock(),
         )
-        _snapshot.value = s.copy(currentUser = nextUser, auditLog = listOf(audit) + s.auditLog)
+        commitState(s.copy(currentUser = nextUser, auditLog = listOf(audit) + s.auditLog))
         return DomainResult.Success(role)
     }
 
@@ -164,7 +213,7 @@ class DemoMarketsStore(
             details = "${product.name} · سعر البيع ${product.salePriceIqd.formatArabic()}",
             createdAtEpochMs = clock(),
         )
-        _snapshot.value = s.copy(products = updatedList, auditLog = listOf(audit) + s.auditLog)
+        commitState(s.copy(products = updatedList, auditLog = listOf(audit) + s.auditLog))
         return DomainResult.Success(product)
     }
 
@@ -188,7 +237,7 @@ class DemoMarketsStore(
             details = customer.name,
             createdAtEpochMs = clock(),
         )
-        _snapshot.value = s.copy(customers = s.customers + customer, auditLog = listOf(audit) + s.auditLog)
+        commitState(s.copy(customers = s.customers + customer, auditLog = listOf(audit) + s.auditLog))
         return DomainResult.Success(customer)
     }
 
@@ -393,19 +442,21 @@ class DemoMarketsStore(
             createdAtEpochMs = now,
         )
 
-        _snapshot.value = s.copy(
-            cashboxIqd = s.cashboxIqd + netIqdDelta,
-            cashboxUsd = s.cashboxUsd + payment.usdReceived,
-            electronicCollectionIqd = s.electronicCollectionIqd + payment.electronicIqd,
-            products = s.products.map { productMap[it.id] ?: it },
-            customers = updatedCustomers,
-            sales = listOf(invoice) + s.sales,
-            cashMovements = cashMovements + s.cashMovements,
-            inventoryMovements = invMovements + s.inventoryMovements,
-            partyLedger = newPartyEntries + s.partyLedger,
-            shifts = s.shifts.map { if (it.id == shift.id) updatedShift else it },
-            auditLog = listOf(audit) + s.auditLog,
-            processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+        commitState(
+            s.copy(
+                cashboxIqd = s.cashboxIqd + netIqdDelta,
+                cashboxUsd = s.cashboxUsd + payment.usdReceived,
+                electronicCollectionIqd = s.electronicCollectionIqd + payment.electronicIqd,
+                products = s.products.map { productMap[it.id] ?: it },
+                customers = updatedCustomers,
+                sales = listOf(invoice) + s.sales,
+                cashMovements = cashMovements + s.cashMovements,
+                inventoryMovements = invMovements + s.inventoryMovements,
+                partyLedger = newPartyEntries + s.partyLedger,
+                shifts = s.shifts.map { if (it.id == shift.id) updatedShift else it },
+                auditLog = listOf(audit) + s.auditLog,
+                processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+            ),
         )
         return DomainResult.Success(invoice)
     }
@@ -428,7 +479,34 @@ class DemoMarketsStore(
         if (lines.isEmpty()) {
             return DomainResult.Error(DomainError.ValidationFailed("فاتورة الشراء فارغة."))
         }
-        val totalIqd = lines.fold(IqdAmount.ZERO) { acc, l -> acc + l.lineTotalIqd }
+        // Explicit domain validation BEFORE computing totals or moving weighted average
+        val productMap = s.products.associateBy { it.id }.toMutableMap()
+        var totalIqd = IqdAmount.ZERO
+        for (line in lines) {
+            if (line.quantity <= 0L) {
+                return DomainResult.Error(
+                    DomainError.ValidationFailed("الكمية المشتراة للمنتج (${line.productName}) يجب أن تكون أكبر من صفر."),
+                )
+            }
+            if (line.unitPurchaseCostIqd < IqdAmount.ZERO) {
+                return DomainResult.Error(
+                    DomainError.ValidationFailed("تكلفة الشراء للمنتج (${line.productName}) لا يمكن أن تكون سالبة."),
+                )
+            }
+            if (!productMap.containsKey(line.productId)) {
+                return DomainResult.Error(DomainError.NotFound("المنتج ${line.productName}"))
+            }
+            val lineTotal = try {
+                line.lineTotalIqd
+            } catch (_: ArithmeticException) {
+                return DomainResult.Error(DomainError.ValidationFailed("تجاوز رقمي غير صالح في إجمالي السطر (${line.productName})."))
+            }
+            totalIqd = try {
+                totalIqd + lineTotal
+            } catch (_: ArithmeticException) {
+                return DomainResult.Error(DomainError.ValidationFailed("تجاوز رقمي غير صالح في إجمالي فاتورة الشراء."))
+            }
+        }
         if (paidCashIqd < IqdAmount.ZERO || paidCashIqd > totalIqd) {
             return DomainResult.Error(DomainError.ValidationFailed("الدفعة النقدية غير صالحة."))
         }
@@ -439,7 +517,6 @@ class DemoMarketsStore(
         val now = clock()
         val invoiceNo = "PUR-${(s.purchases.size + 1).toString().padStart(4, '0')}"
         val creditIqd = totalIqd - paidCashIqd
-        val productMap = s.products.associateBy { it.id }.toMutableMap()
         val invMovements = mutableListOf<InventoryMovement>()
 
         for (line in lines) {
@@ -534,17 +611,19 @@ class DemoMarketsStore(
             createdAtEpochMs = now,
         )
 
-        _snapshot.value = s.copy(
-            cashboxIqd = s.cashboxIqd - paidCashIqd,
-            products = s.products.map { productMap[it.id] ?: it },
-            suppliers = updatedSuppliers,
-            purchases = listOf(purchase) + s.purchases,
-            cashMovements = newCashMovements + s.cashMovements,
-            inventoryMovements = invMovements + s.inventoryMovements,
-            partyLedger = newPartyEntries + s.partyLedger,
-            shifts = s.shifts.map { if (it.id == shift.id) updatedShift else it },
-            auditLog = listOf(audit) + s.auditLog,
-            processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+        commitState(
+            s.copy(
+                cashboxIqd = s.cashboxIqd - paidCashIqd,
+                products = s.products.map { productMap[it.id] ?: it },
+                suppliers = updatedSuppliers,
+                purchases = listOf(purchase) + s.purchases,
+                cashMovements = newCashMovements + s.cashMovements,
+                inventoryMovements = invMovements + s.inventoryMovements,
+                partyLedger = newPartyEntries + s.partyLedger,
+                shifts = s.shifts.map { if (it.id == shift.id) updatedShift else it },
+                auditLog = listOf(audit) + s.auditLog,
+                processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+            ),
         )
         return DomainResult.Success(purchase)
     }
@@ -565,6 +644,11 @@ class DemoMarketsStore(
             ?: return DomainResult.Error(DomainError.NotFound("المورد"))
         if (amountIqd <= IqdAmount.ZERO) {
             return DomainResult.Error(DomainError.ValidationFailed("مبلغ السداد يجب أن يكون أكبر من صفر."))
+        }
+        if (amountIqd > supplier.payableBalanceIqd) {
+            return DomainResult.Error(
+                DomainError.ValidationFailed("المبلغ يتجاوز المستحق الحالي للمورد (${supplier.payableBalanceIqd.formatArabic()})."),
+            )
         }
         if (s.cashboxIqd < amountIqd) {
             return DomainResult.Error(DomainError.InsufficientCashbox(CashboxType.IQD_CASH.titleAr))
@@ -605,18 +689,20 @@ class DemoMarketsStore(
             details = "${supplier.name} · ${amountIqd.formatArabic()}",
             createdAtEpochMs = now,
         )
-        _snapshot.value = s.copy(
-            cashboxIqd = s.cashboxIqd - amountIqd,
-            suppliers = s.suppliers.map {
-                if (it.id == supplier.id) it.copy(payableBalanceIqd = it.payableBalanceIqd - amountIqd) else it
-            },
-            cashMovements = listOf(cm) + s.cashMovements,
-            partyLedger = listOf(entry) + s.partyLedger,
-            shifts = s.shifts.map {
-                if (it.id == shift.id) it.copy(expectedIqd = it.expectedIqd - amountIqd) else it
-            },
-            auditLog = listOf(audit) + s.auditLog,
-            processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+        commitState(
+            s.copy(
+                cashboxIqd = s.cashboxIqd - amountIqd,
+                suppliers = s.suppliers.map {
+                    if (it.id == supplier.id) it.copy(payableBalanceIqd = it.payableBalanceIqd - amountIqd) else it
+                },
+                cashMovements = listOf(cm) + s.cashMovements,
+                partyLedger = listOf(entry) + s.partyLedger,
+                shifts = s.shifts.map {
+                    if (it.id == shift.id) it.copy(expectedIqd = it.expectedIqd - amountIqd) else it
+                },
+                auditLog = listOf(audit) + s.auditLog,
+                processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+            ),
         )
         return DomainResult.Success(entry)
     }
@@ -677,18 +763,20 @@ class DemoMarketsStore(
             details = "${customer.name} · ${amountIqd.formatArabic()}",
             createdAtEpochMs = now,
         )
-        _snapshot.value = s.copy(
-            cashboxIqd = s.cashboxIqd + amountIqd,
-            customers = s.customers.map {
-                if (it.id == customer.id) it.copy(debtBalanceIqd = it.debtBalanceIqd - amountIqd) else it
-            },
-            cashMovements = listOf(cm) + s.cashMovements,
-            partyLedger = listOf(entry) + s.partyLedger,
-            shifts = s.shifts.map {
-                if (it.id == shift.id) it.copy(expectedIqd = it.expectedIqd + amountIqd) else it
-            },
-            auditLog = listOf(audit) + s.auditLog,
-            processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+        commitState(
+            s.copy(
+                cashboxIqd = s.cashboxIqd + amountIqd,
+                customers = s.customers.map {
+                    if (it.id == customer.id) it.copy(debtBalanceIqd = it.debtBalanceIqd - amountIqd) else it
+                },
+                cashMovements = listOf(cm) + s.cashMovements,
+                partyLedger = listOf(entry) + s.partyLedger,
+                shifts = s.shifts.map {
+                    if (it.id == shift.id) it.copy(expectedIqd = it.expectedIqd + amountIqd) else it
+                },
+                auditLog = listOf(audit) + s.auditLog,
+                processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+            ),
         )
         return DomainResult.Success(entry)
     }
@@ -711,6 +799,24 @@ class DemoMarketsStore(
             ?: return DomainResult.Error(DomainError.NotFound("الفاتورة الأصلية"))
         if (lines.isEmpty()) {
             return DomainResult.Error(DomainError.InvalidReturn("يجب اختيار صنف واحد على الأقل."))
+        }
+        if (refundCashIqd < IqdAmount.ZERO || refundCreditAdjustmentIqd < IqdAmount.ZERO) {
+            return DomainResult.Error(DomainError.InvalidReturn("مبالغ رد المرتجع لا يمكن أن تكون سالبة."))
+        }
+        if (refundCreditAdjustmentIqd > IqdAmount.ZERO) {
+            val customerId = original.customerId
+                ?: return DomainResult.Error(
+                    DomainError.InvalidReturn("لا يمكن إجراء تسوية ائتمانية لفاتورة غير مرتبطة بعميل."),
+                )
+            val customer = s.customers.firstOrNull { it.id == customerId }
+                ?: return DomainResult.Error(DomainError.NotFound("العميل"))
+            if (refundCreditAdjustmentIqd > customer.debtBalanceIqd) {
+                return DomainResult.Error(
+                    DomainError.InvalidReturn(
+                        "التسوية الائتمانية (${refundCreditAdjustmentIqd.formatArabic()}) تتجاوز دين العميل الحالي (${customer.debtBalanceIqd.formatArabic()}).",
+                    ),
+                )
+            }
         }
 
         val totalRefund = lines.fold(IqdAmount.ZERO) { acc, l -> acc + l.refundTotalIqd }
@@ -848,19 +954,21 @@ class DemoMarketsStore(
             createdAtEpochMs = now,
         )
 
-        _snapshot.value = s.copy(
-            cashboxIqd = s.cashboxIqd - refundCashIqd,
-            products = s.products.map { productMap[it.id] ?: it },
-            customers = updatedCustomers,
-            returns = listOf(record) + s.returns,
-            cashMovements = newCashMovements + s.cashMovements,
-            inventoryMovements = invMovements + s.inventoryMovements,
-            partyLedger = newPartyEntries + s.partyLedger,
-            shifts = s.shifts.map {
-                if (it.id == shift.id) it.copy(expectedIqd = it.expectedIqd - refundCashIqd) else it
-            },
-            auditLog = listOf(audit) + s.auditLog,
-            processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+        commitState(
+            s.copy(
+                cashboxIqd = s.cashboxIqd - refundCashIqd,
+                products = s.products.map { productMap[it.id] ?: it },
+                customers = updatedCustomers,
+                returns = listOf(record) + s.returns,
+                cashMovements = newCashMovements + s.cashMovements,
+                inventoryMovements = invMovements + s.inventoryMovements,
+                partyLedger = newPartyEntries + s.partyLedger,
+                shifts = s.shifts.map {
+                    if (it.id == shift.id) it.copy(expectedIqd = it.expectedIqd - refundCashIqd) else it
+                },
+                auditLog = listOf(audit) + s.auditLog,
+                processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+            ),
         )
         return DomainResult.Success(record)
     }
@@ -906,14 +1014,16 @@ class DemoMarketsStore(
             details = "${cm.description} · ${amountIqd.formatArabic()}",
             createdAtEpochMs = now,
         )
-        _snapshot.value = s.copy(
-            cashboxIqd = s.cashboxIqd - amountIqd,
-            cashMovements = listOf(cm) + s.cashMovements,
-            shifts = s.shifts.map {
-                if (it.id == shift.id) it.copy(expectedIqd = it.expectedIqd - amountIqd) else it
-            },
-            auditLog = listOf(audit) + s.auditLog,
-            processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+        commitState(
+            s.copy(
+                cashboxIqd = s.cashboxIqd - amountIqd,
+                cashMovements = listOf(cm) + s.cashMovements,
+                shifts = s.shifts.map {
+                    if (it.id == shift.id) it.copy(expectedIqd = it.expectedIqd - amountIqd) else it
+                },
+                auditLog = listOf(audit) + s.auditLog,
+                processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+            ),
         )
         return DomainResult.Success(cm)
     }
@@ -962,14 +1072,16 @@ class DemoMarketsStore(
             details = "${amountIqd.formatArabic()} (حركة حقوق ملكية وليست مصروفاً)",
             createdAtEpochMs = now,
         )
-        _snapshot.value = s.copy(
-            cashboxIqd = s.cashboxIqd - amountIqd,
-            cashMovements = listOf(cm) + s.cashMovements,
-            shifts = s.shifts.map {
-                if (it.id == shift.id) it.copy(expectedIqd = it.expectedIqd - amountIqd) else it
-            },
-            auditLog = listOf(audit) + s.auditLog,
-            processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+        commitState(
+            s.copy(
+                cashboxIqd = s.cashboxIqd - amountIqd,
+                cashMovements = listOf(cm) + s.cashMovements,
+                shifts = s.shifts.map {
+                    if (it.id == shift.id) it.copy(expectedIqd = it.expectedIqd - amountIqd) else it
+                },
+                auditLog = listOf(audit) + s.auditLog,
+                processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+            ),
         )
         return DomainResult.Success(cm)
     }
@@ -1031,17 +1143,19 @@ class DemoMarketsStore(
             details = "${usdAmount.formatUsd()} → ${iqdOut.formatArabic()} بسعر ${rate.formatArabic()}",
             createdAtEpochMs = now,
         )
-        _snapshot.value = s.copy(
-            cashboxUsd = s.cashboxUsd - usdAmount,
-            cashboxIqd = s.cashboxIqd + iqdOut,
-            cashMovements = listOf(iqdInMove, usdOutMove) + s.cashMovements,
-            shifts = s.shifts.map {
-                if (it.id == shift.id) {
-                    it.copy(expectedUsd = it.expectedUsd - usdAmount, expectedIqd = it.expectedIqd + iqdOut)
-                } else it
-            },
-            auditLog = listOf(audit) + s.auditLog,
-            processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+        commitState(
+            s.copy(
+                cashboxUsd = s.cashboxUsd - usdAmount,
+                cashboxIqd = s.cashboxIqd + iqdOut,
+                cashMovements = listOf(iqdInMove, usdOutMove) + s.cashMovements,
+                shifts = s.shifts.map {
+                    if (it.id == shift.id) {
+                        it.copy(expectedUsd = it.expectedUsd - usdAmount, expectedIqd = it.expectedIqd + iqdOut)
+                    } else it
+                },
+                auditLog = listOf(audit) + s.auditLog,
+                processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+            ),
         )
         return DomainResult.Success(usdOutMove to iqdInMove)
     }
@@ -1071,9 +1185,11 @@ class DemoMarketsStore(
             expectedIqd = openingIqd,
             expectedUsd = openingUsd,
         )
-        _snapshot.value = s.copy(
-            shifts = listOf(shift) + s.shifts,
-            processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+        commitState(
+            s.copy(
+                shifts = listOf(shift) + s.shifts,
+                processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+            ),
         )
         return DomainResult.Success(shift)
     }
@@ -1104,10 +1220,12 @@ class DemoMarketsStore(
             details = "المتوقع ${shift.expectedIqd.formatArabic()} | المعدود ${countedIqd.formatArabic()} | الفرق ${(countedIqd - shift.expectedIqd).formatArabic()}",
             createdAtEpochMs = clock(),
         )
-        _snapshot.value = s.copy(
-            shifts = s.shifts.map { if (it.id == shift.id) closed else it },
-            auditLog = listOf(audit) + s.auditLog,
-            processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+        commitState(
+            s.copy(
+                shifts = s.shifts.map { if (it.id == shift.id) closed else it },
+                auditLog = listOf(audit) + s.auditLog,
+                processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+            ),
         )
         return DomainResult.Success(closed)
     }
@@ -1156,12 +1274,14 @@ class DemoMarketsStore(
             details = "اعتماد ${variance.formatArabic()} بصورة مستقلة بعد المراجعة.",
             createdAtEpochMs = clock(),
         )
-        _snapshot.value = s.copy(
-            cashboxIqd = s.cashboxIqd + variance,
-            cashMovements = listOf(shortageMove) + s.cashMovements,
-            shifts = s.shifts.map { if (it.id == shift.id) approvedShift else it },
-            auditLog = listOf(audit) + s.auditLog,
-            processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+        commitState(
+            s.copy(
+                cashboxIqd = s.cashboxIqd + variance,
+                cashMovements = listOf(shortageMove) + s.cashMovements,
+                shifts = s.shifts.map { if (it.id == shift.id) approvedShift else it },
+                auditLog = listOf(audit) + s.auditLog,
+                processedIdempotencyKeys = s.processedIdempotencyKeys + idempotencyKey,
+            ),
         )
         return DomainResult.Success(approvedShift)
     }
